@@ -25,6 +25,8 @@ NAS_HOST="${PING_LOGGER_NAS_HOST:-192.168.0.18}"
 NAS_SSH="${PING_LOGGER_NAS_SSH:-nas}"
 WAN_HOST="${PING_LOGGER_WAN_HOST:-1.1.1.1}"
 TEMP_ALERT="${PING_LOGGER_TEMP_ALERT:-95}"
+CAPTURE="${PING_LOGGER_CAPTURE:-1}"
+CAPTURE_BIN=/usr/local/sbin/arr-flood-capture
 
 HEADER="time,gw_loss,gw_rtt,nas_loss,nas_rtt,wan_loss,wan_rtt,rx_pause_xoff,cpu_temp_c,pkg_throttle_count"
 THROTTLE_FILE=/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count
@@ -68,6 +70,17 @@ check_nas_wan() {
     echo "$(date '+%F %T'): NAS view of WAN during loss: ${out:-no answer from NAS}"
 }
 
+# Records a one-minute LAN capture via the root-owned helper (see
+# scripts/arr-flood-capture and sudoers.d/arr-flood-capture), so the traffic
+# present while the NAS drops off can be identified afterwards. Background,
+# like check_nas_wan; the helper rate-limits itself.
+capture_lan() {
+    [ "$CAPTURE" = 1 ] && [ -x "$CAPTURE_BIN" ] || return 0
+    local out
+    out="$(sudo -n "$CAPTURE_BIN" 2>&1)"
+    echo "$(date '+%F %T'): LAN capture: ${out:-no output}"
+}
+
 lossy=0
 hot=0
 while true; do
@@ -107,6 +120,7 @@ while true; do
         if [ "$lossy" -eq "$STREAK" ]; then
             echo "$ts: Packet loss started (gateway=${gw_res%%,*}% nas=${nas_res%%,*}% wan=${wan_res%%,*}%)"
             check_nas_wan &
+            capture_lan &
         fi
     else
         [ "$lossy" -ge "$STREAK" ] && echo "$ts: Packet loss cleared after $lossy lossy samples"

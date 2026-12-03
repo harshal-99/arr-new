@@ -5,6 +5,10 @@
 # The flash partition is unmounted after boot, so copy the watchdog to tmpfs
 # and run it detached from there.
 
+# The port the NAS's address (192.168.0.18) lives on: eth0 = Adapter 1
+# (2.5GbE Realtek r8125), eth1 = Adapter 2 (1GbE). See nas/PORT2-MIGRATION.md.
+IFACE=eth0
+
 cp /tmp/config/nic-watchdog.sh /tmp/nic-watchdog.sh
 chmod 755 /tmp/nic-watchdog.sh
-setsid /tmp/nic-watchdog.sh >/dev/null 2>&1 < /dev/null &
+NIC_WATCHDOG_IFACE="$IFACE" setsid /tmp/nic-watchdog.sh >/dev/null 2>&1 < /dev/null &

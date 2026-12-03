@@ -81,22 +81,30 @@ probe() {
     probe_result="${probe_result# }"
 }
 
-missed() {
-    ethtool -S "$IFACE" 2>/dev/null | awk '/rx_mac_missed/ {print $2; exit}'
-}
-
+# Counter names differ by driver: eth0 is Realtek r8125, eth1 (Adapter 2) is
+# Rockchip stmmac (rk_gmac-dwmac). The stmmac equivalents are mapped onto the
+# same four columns so logs from either port read the same way:
+#   rx_mac_missed <- rx_missed_cntr + mmc_rx_fifo_overflow
+#   rx_missed     <- rx_overflow_cntr
+#   rx_pause_on   <- mmc_rx_pause_frames
+#   tx_pause_on   <- mmc_tx_pause_frame
 # Prints "rx_mac_missed rx_missed rx_pause_on tx_pause_on" (0 if absent).
 counters() {
     ethtool -S "$IFACE" 2>/dev/null | awk '
-        $1 == "rx_mac_missed:" { m = $2 }
-        $1 == "rx_missed:"     { r = $2 }
-        $1 == "rx_pause_on:"   { rp = $2 }
-        $1 == "tx_pause_on:"   { tp = $2 }
-        END {
-            if (m == "") m = 0; if (r == "") r = 0
-            if (rp == "") rp = 0; if (tp == "") tp = 0
-            print m, r, rp, tp
-        }'
+        $1 == "rx_mac_missed:"        { m = $2 }
+        $1 == "rx_missed:"            { r = $2 }
+        $1 == "rx_pause_on:"          { rp = $2 }
+        $1 == "tx_pause_on:"          { tp = $2 }
+        $1 == "rx_missed_cntr:"       { m += $2 }
+        $1 == "mmc_rx_fifo_overflow:" { m += $2 }
+        $1 == "rx_overflow_cntr:"     { r += $2 }
+        $1 == "mmc_rx_pause_frames:"  { rp += $2 }
+        $1 == "mmc_tx_pause_frame:"   { tp += $2 }
+        END { print m + 0, r + 0, rp + 0, tp + 0 }'
+}
+
+missed() {
+    counters | awk '{print $1}'
 }
 
 # "rx_mac_missed=+N rx_missed=+N rx_pause_on=+N tx_pause_on=+N" between two
