@@ -7,7 +7,7 @@
 
 # The port the NAS's address (192.168.0.18) lives on: eth0 = Adapter 1
 # (2.5GbE Realtek r8125), eth1 = Adapter 2 (1GbE). See nas/PORT2-MIGRATION.md.
-IFACE=eth0
+IFACE=eth1
 
 cp /tmp/config/nic-watchdog.sh /tmp/nic-watchdog.sh
 chmod 755 /tmp/nic-watchdog.sh

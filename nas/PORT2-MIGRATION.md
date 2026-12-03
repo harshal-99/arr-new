@@ -87,9 +87,12 @@ ssh -t nas 'sudo /etc/init.d/init_disk.sh mount_flash_config \
   && sudo /etc/init.d/init_disk.sh umount_flash_config \
   && sudo sh -c "kill \$(cat /var/run/nic-watchdog.pid); rm -f /var/run/nic-watchdog.pid; \
        cp /tmp/nwd-new/nic-watchdog.sh /tmp/nic-watchdog.run && chmod 755 /tmp/nic-watchdog.run; \
-       NIC_WATCHDOG_IFACE=eth1 setsid /tmp/nic-watchdog.run </dev/null >/dev/null 2>&1 &"'
-ssh nas 'tail -2 /share/CACHEDEV1_DATA/.nic-watchdog/nic-watchdog.log'
+       NIC_WATCHDOG_IFACE=eth1 nohup setsid /tmp/nic-watchdog.run </dev/null >/dev/null 2>&1 & sleep 2"; sleep 1'
+ssh nas 'cat /var/run/nic-watchdog.pid; tail -2 /share/CACHEDEV1_DATA/.nic-watchdog/nic-watchdog.log'
 ```
+
+Use `nohup` and the `sleep`s: without them, the watchdog started inside `ssh -t` + `sudo` died
+when the session closed (2026-12-03).
 
 The last line should read `started (iface=eth1 ...`, followed by `check` lines
 showing both targets `ok`.
