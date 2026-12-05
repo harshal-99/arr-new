@@ -5,8 +5,15 @@
 # unreachable, and only a router restart cleared it; this host saw no
 # broadcast/multicast rise, so the frames are probably unicast).
 #
-# Runs as root, from a root-owned copy, with no arguments, so the sudoers rule
-# can allow exactly this one command (sudoers.d/arr-flood-capture). Deploy:
+# With the single argument "nas" it instead records only ARP, ICMP and NAS
+# traffic, plus ARP probes of the NAS and gateway, while the NAS has stayed
+# unreachable (2026-12-03/04: hours-long LAN-wide episodes where this host
+# sent ~4x more packets than it received). That shows whether the NAS's
+# replies reach this host's port at all - and so whether the fault is on this
+# host's side of the switch or between the switch and the BE400/NAS.
+#
+# Runs as root, from a root-owned copy, with no arguments or just "nas", so
+# the sudoers rule can allow exactly these commands (sudoers.d/arr-flood-capture). Deploy:
 #   sudo install -m 755 -o root -g root scripts/arr-flood-capture /usr/local/sbin/arr-flood-capture
 # scripts/ping-logger.sh calls it with `sudo -n` when a loss streak starts.
 #
@@ -21,6 +28,8 @@ set -uo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 IFACE=enp3s0
+NAS_IP=192.168.0.18
+GW_IP=192.168.0.1
 OUT_DIR=/var/log/arr-flood-capture
 OWNER_GROUP=harshal
 SECONDS_MAX=60
@@ -35,24 +44,36 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+case "${1:-}" in
+    "") MODE=lan; PREFIX=""; FILTER="" ;;
+    nas) MODE=nas; PREFIX="nas-"; FILTER="arp or icmp or host $NAS_IP" ;;
+    *) echo "arr-flood-capture: unknown mode '$1' (use no argument, or nas)" >&2; exit 2 ;;
+esac
+
 install -d -m 750 -o root -g "$OWNER_GROUP" "$OUT_DIR" || exit 1
 
 # One capture at a time, and none if the last one is recent: a long outage
 # re-triggers the caller after every recovery blip.
-exec 9>"$OUT_DIR/.lock"
+# Each mode has its own lock and gap, so the start-of-loss capture doesn't
+# block the NAS capture taken a minute later in the same episode.
+exec 9>"$OUT_DIR/.lock-$MODE"
 if ! flock -n 9; then
-    echo "arr-flood-capture: a capture is already running"
+    echo "arr-flood-capture: a $MODE capture is already running"
     exit 0
 fi
-recent="$(find "$OUT_DIR" -maxdepth 1 -name '*.pcap' -mmin -"$MIN_GAP_MIN" -print -quit)"
+if [ "$MODE" = nas ]; then
+    recent="$(find "$OUT_DIR" -maxdepth 1 -name 'nas-*.pcap' -mmin -"$MIN_GAP_MIN" -print -quit)"
+else
+    recent="$(find "$OUT_DIR" -maxdepth 1 -name '2*.pcap' -mmin -"$MIN_GAP_MIN" -print -quit)"
+fi
 if [ -n "$recent" ]; then
     echo "arr-flood-capture: skipped, last capture $recent is under ${MIN_GAP_MIN} min old"
     exit 0
 fi
 
 stamp="$(date +%Y%m%d-%H%M%S)"
-pcap="$OUT_DIR/$stamp.pcap"
-meta="$OUT_DIR/$stamp.txt"
+pcap="$OUT_DIR/$PREFIX$stamp.pcap"
+meta="$OUT_DIR/$PREFIX$stamp.txt"
 
 snapshot() {
     echo "=== $1: $(date '+%F %T') ==="
@@ -65,11 +86,30 @@ snapshot() {
     echo
 }
 
+# ARP probes run during the capture, so their requests and any replies are
+# in the pcap; their own summary goes into the .txt.
+arp_probes() {
+    sleep 2
+    if ! command -v arping >/dev/null; then
+        echo "--- arping not installed (apt install iputils-arping); skipped ARP probes"
+        return
+    fi
+    for ip in "$NAS_IP" "$GW_IP"; do
+        echo "--- arping -c 5 $ip"
+        arping -I "$IFACE" -c 5 -w 6 "$ip" 2>&1
+    done
+}
+
 {
+    echo "mode: $MODE${FILTER:+, filter: $FILTER}"
     snapshot before
+    [ "$MODE" = nas ] && arp_probes > "$meta.arp" 2>&1 &
+    # shellcheck disable=SC2086 # FILTER is a tcpdump expression, split on purpose
     timeout "$((SECONDS_MAX + 5))" tcpdump -i "$IFACE" -nn -e -s "$SNAPLEN" \
-        -c "$PACKETS_MAX" -G "$SECONDS_MAX" -W 1 -Z root -w "$pcap" 2>&1
+        -c "$PACKETS_MAX" -G "$SECONDS_MAX" -W 1 -Z root -w "$pcap" $FILTER 2>&1
     echo "tcpdump exit: $?"
+    wait
+    if [ -f "$meta.arp" ]; then cat "$meta.arp"; rm -f "$meta.arp"; fi
     echo
     snapshot after
 } > "$meta" 2>&1

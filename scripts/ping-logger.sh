@@ -5,9 +5,13 @@
 # lost gateway/NAS/WAN traffic for ~19 min while its link never dropped).
 # This samples every few seconds and records per-target loss/RTT to a daily
 # CSV, plus the NIC's received PAUSE-frame counter (a congested switch sends
-# these). When loss starts, it also asks the NAS - which sits on the same
-# 2.5G switch - whether it can reach the internet, to tell "whole switch or
-# uplink is bad" apart from "only this host's port/cable is bad".
+# these). When loss starts, it also asks the NAS - which is cabled to a BE400
+# LAN port, while this host sits behind the 2.5G switch - whether it can reach
+# the internet, to tell "router/uplink is bad" apart from "only this host's
+# side is bad".
+# It also pings the Airtel ONT (192.168.1.1, the BE400's upstream since
+# 2026-11-30), so an internet-only drop shows whether the BE400 lost the ONT
+# or the ONT lost Airtel. scripts/classify-outages.py labels the episodes.
 # It also records the CPU package temperature and the cumulative package
 # thermal-throttle count, and fsyncs the CSV after each sample: the host has
 # frozen silently under sustained Tdarr load at 93-95 C (2026-09-26,
@@ -24,11 +28,15 @@ IFACE="${PING_LOGGER_IFACE:-enp3s0}"
 NAS_HOST="${PING_LOGGER_NAS_HOST:-192.168.0.18}"
 NAS_SSH="${PING_LOGGER_NAS_SSH:-nas}"
 WAN_HOST="${PING_LOGGER_WAN_HOST:-1.1.1.1}"
+ONT_HOST="${PING_LOGGER_ONT_HOST:-192.168.1.1}"
+# Samples of continuous NAS loss (~6.5 s each) before the NAS-focused capture.
+NAS_CAPTURE_AFTER="${PING_LOGGER_NAS_CAPTURE_AFTER:-10}"
 TEMP_ALERT="${PING_LOGGER_TEMP_ALERT:-95}"
 CAPTURE="${PING_LOGGER_CAPTURE:-1}"
 CAPTURE_BIN=/usr/local/sbin/arr-flood-capture
 
-HEADER="time,gw_loss,gw_rtt,nas_loss,nas_rtt,wan_loss,wan_rtt,rx_pause_xoff,cpu_temp_c,pkg_throttle_count"
+# New columns go at the end so positional readers of older files keep working.
+HEADER="time,gw_loss,gw_rtt,nas_loss,nas_rtt,wan_loss,wan_rtt,rx_pause_xoff,cpu_temp_c,pkg_throttle_count,ont_loss,ont_rtt"
 THROTTLE_FILE=/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count
 # thermal_zone numbering is not stable across kernels, so find it by type.
 TEMP_FILE=""
@@ -74,14 +82,21 @@ check_nas_wan() {
 # scripts/arr-flood-capture and sudoers.d/arr-flood-capture), so the traffic
 # present while the NAS drops off can be identified afterwards. Background,
 # like check_nas_wan; the helper rate-limits itself.
+# With "nas", records ARP/ICMP/NAS traffic once the NAS has stayed
+# unreachable, to see whether its replies reach this host's port at all.
 capture_lan() {
     [ "$CAPTURE" = 1 ] && [ -x "$CAPTURE_BIN" ] || return 0
     local out
-    out="$(sudo -n "$CAPTURE_BIN" 2>&1)"
-    echo "$(date '+%F %T'): LAN capture: ${out:-no output}"
+    if [ "${1:-}" = nas ]; then
+        out="$(sudo -n "$CAPTURE_BIN" nas 2>&1)"
+    else
+        out="$(sudo -n "$CAPTURE_BIN" 2>&1)"
+    fi
+    echo "$(date '+%F %T'): LAN capture${1:+ ($1)}: ${out:-no output}"
 }
 
 lossy=0
+nas_lossy=0
 hot=0
 while true; do
     ts="$(date '+%F %T')"
@@ -95,14 +110,15 @@ while true; do
     fi
 
     gw="$(gateway)"
-    # Run the three probes concurrently so one interval stays ~1s regardless.
+    # Run the probes concurrently so one interval stays ~1s regardless.
     exec 3< <(probe "${gw:-192.168.0.1}")
     exec 4< <(probe "$NAS_HOST")
     exec 5< <(probe "$WAN_HOST")
-    gw_res="$(cat <&3)"; nas_res="$(cat <&4)"; wan_res="$(cat <&5)"
-    exec 3<&- 4<&- 5<&-
+    exec 6< <(probe "$ONT_HOST")
+    gw_res="$(cat <&3)"; nas_res="$(cat <&4)"; wan_res="$(cat <&5)"; ont_res="$(cat <&6)"
+    exec 3<&- 4<&- 5<&- 6<&-
     temp="$(cpu_temp)"
-    echo "$ts,$gw_res,$nas_res,$wan_res,$(pause_frames),$temp,$(cat "$THROTTLE_FILE" 2>/dev/null)" >> "$csv"
+    echo "$ts,$gw_res,$nas_res,$wan_res,$(pause_frames),$temp,$(cat "$THROTTLE_FILE" 2>/dev/null),$ont_res" >> "$csv"
     sync "$csv"
 
     if [ -n "$temp" ] && [ "$temp" -ge "$TEMP_ALERT" ]; then
@@ -113,12 +129,25 @@ while true; do
         hot=0
     fi
 
+    # The NAS-focused capture: the start-of-loss capture fires before a
+    # LAN-wide episode has settled, so take a second one mid-episode.
+    if [ "${nas_res%%,*}" = 100 ]; then
+        nas_lossy=$((nas_lossy + 1))
+        if [ "$nas_lossy" -eq "$NAS_CAPTURE_AFTER" ]; then
+            echo "$ts: NAS unreachable for $nas_lossy samples (gateway=${gw_res%%,*}% wan=${wan_res%%,*}% ont=${ont_res%%,*}%)"
+            capture_lan nas &
+        fi
+    else
+        nas_lossy=0
+    fi
+
     # Only a loss streak (not a single dropped ping) is reported to the
     # journal and triggers the NAS-side check; the CSV has every sample.
+    # The ONT isn't part of the streak test: the internet probe covers it.
     if [[ "${gw_res%%,*}" != 0 || "${nas_res%%,*}" != 0 || "${wan_res%%,*}" != 0 ]]; then
         lossy=$((lossy + 1))
         if [ "$lossy" -eq "$STREAK" ]; then
-            echo "$ts: Packet loss started (gateway=${gw_res%%,*}% nas=${nas_res%%,*}% wan=${wan_res%%,*}%)"
+            echo "$ts: Packet loss started (gateway=${gw_res%%,*}% nas=${nas_res%%,*}% wan=${wan_res%%,*}% ont=${ont_res%%,*}%)"
             check_nas_wan &
             capture_lan &
         fi

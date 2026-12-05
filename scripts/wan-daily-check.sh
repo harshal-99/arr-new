@@ -18,12 +18,21 @@ Daily read-only check: did the 2026-11-30 Airtel network change stop the interne
 
 Context: this runs on the home server (repo $REPO). Until 2026-11-30 09:30 IST the TP-Link Archer BE400 router dialled its own PPPoE session through the Airtel ZTE ONT's Bridge connection while the ONT ran a second PPPoE session, and the host saw about 10 internet-only outages in the 10 days Nov 20-30 (roughly 1 per day, 2-37 min each). At 09:30 IST on 2026-11-30 the BE400 was switched to Dynamic IP behind the ONT's routed session (ONT LAN4 bound to WAN-TR069_INTERNET, BE400 WAN = 192.168.1.2, ONT DMZ -> BE400), and BE400 ECO Mode was turned off.
 
+Network layout: Airtel ZTE ONT (192.168.1.1) -> BE400 router (192.168.0.1) -> its LAN ports carry the NAS (192.168.0.18, cabled directly) and a 2.5G switch with this host (192.168.0.19) behind it.
+
 Steps:
-1. Run: journalctl --user -u arr-ping-logger --since '2026-11-30 09:31' --no-pager | grep -E 'Packet loss (started|cleared)'. An internet-only outage is a 'started' line with gateway=0% nas=0% and wan>0%, paired with the next 'cleared' line (duration = lossy samples x ~5 s). Lines with gateway=100% mean the LAN/host itself was down, so list them separately (also check journalctl --list-boots | tail -3 for reboots).
-2. Cross-check with the CSVs in $REPO/diagnostics/ping/ping-YYYY-MM-DD.csv (columns: time,gw_loss,gw_rtt,nas_loss,nas_rtt,wan_loss,wan_rtt,...): count samples since the change where wan_loss>0 and gw_loss=0.
+1. Run: python3 -I $REPO/scripts/classify-outages.py --since '2026-11-30 09:30'. It groups the ping logger's 5-second samples (diagnostics/ping/*.csv) into loss episodes and labels each by its most common sample category, with the full mix in brackets:
+   - AIRTEL: internet lost while gateway, NAS and ONT all answer (upstream Airtel)
+   - ONT: internet lost and the ONT unreachable too (BE400 WAN port/cable or ONT LAN side)
+   - WAN: internet-only from before the ONT was monitored (2026-12-05), so ONT vs Airtel is unknown
+   - ROUTER: the BE400 stopped answering entirely (hang/reboot, ~2 min)
+   - LAN: NAS and/or gateway partly lost - the home LAN failing, NOT the ISP
+   - NAS: only the NAS lost
+   Only AIRTEL, ONT and WAN episodes count as internet drops for judging the router change; report ROUTER, LAN and NAS separately. Also run it with no --since (default: the last 24 h) for the last-day view, and check journalctl --list-boots | tail -3 for host reboots.
+2. Run: journalctl --user -u arr-ping-logger --since '24 hours ago' --no-pager | grep -E 'NAS unreachable|LAN capture'. List any captures taken (files under /var/log/arr-flood-capture/) so the owner knows there is evidence to look at; do not analyse them.
 3. Check that the BE400 is still behind the ONT: ping -c1 -t2 -W2 1.1.1.1 should report 'Time to live exceeded' from 192.168.1.1.
 
-Report, briefly: days since the change; number of internet-only outages since the change, each with start time (IST) and duration; outages in the last 24 h; the rate compared with the ~1/day baseline; whether hop 2 is still 192.168.1.1; and a one-line verdict (fix holding / too early / drops continuing). If drops continue, note whether their timing looks like ONT-side PPPoE re-dials (all traffic lost at once, recovery within ~2 min) or longer partial-loss episodes (upstream Airtel).
+Report, briefly: days since the change; internet drops (AIRTEL/ONT/WAN) since the change, each with start time (IST), duration and label; the internet-drop rate per day against the ~1/day baseline (note that the baseline counted some LAN episodes too, so it overstates the real pre-change internet rate); internet drops in the last 24 h; then ROUTER, LAN and NAS episodes in the last 24 h with times and durations, and any captures taken; whether hop 2 is still 192.168.1.1; and a one-line verdict covering both internet (fix holding / too early / drops continuing) and LAN (quiet / ROUTER or LAN episodes continuing).
 
 4. Email the report with the Gmail send_message tool to $WAN_CHECK_EMAIL (the owner; send to nobody else). Subject: 'Home WAN check YYYY-MM-DD: <verdict>' (IST date). Body: the verdict on the first line, then the report as plain text. Send exactly one email per run, even if a step failed; in that case say which step failed and why.
 EOF

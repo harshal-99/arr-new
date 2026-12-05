@@ -1,8 +1,10 @@
 # Lets scripts/ping-logger.sh (run as harshal by arr-ping-logger.service)
-# start a fixed one-minute LAN capture when an outage begins. Only the
-# root-owned copy, with no arguments ("" forbids any), is allowed; the copy in
+# start a fixed one-minute LAN capture when an outage begins, or the
+# NAS-focused one ("nas") when the NAS stays unreachable. Only the root-owned
+# copy, with no arguments ("" forbids any) or exactly "nas", is allowed; the copy in
 # the repo is user-writable, so it must never be the path named here.
 # Deploy:
 #   sudo install -m 755 -o root -g root scripts/arr-flood-capture /usr/local/sbin/arr-flood-capture
 #   sudo install -m 440 -o root -g root sudoers.d/arr-flood-capture /etc/sudoers.d/arr-flood-capture && sudo visudo -c
 harshal ALL=(root) NOPASSWD: /usr/local/sbin/arr-flood-capture ""
+harshal ALL=(root) NOPASSWD: /usr/local/sbin/arr-flood-capture nas
