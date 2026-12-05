@@ -68,11 +68,11 @@ def login(page, url, password):
     page.get_by_text(re.compile(r"^\s*LOG IN\s*$", re.I)).first.click()
     # The header's "Log Out" appears only once logged in.
     try:
-        visible(page, "Log Out").wait_for(timeout=30000)
+        visible(page, "Log Out").wait_for(timeout=60000)
     except PWTimeout:
         lines = [t.strip() for t in page.locator("body").inner_text().split("\n") if t.strip()]
         hint = [t for t in lines if re.search(r"incorrect|invalid|wrong|locked|another|attempt", t, re.I)]
-        raise SystemExit("BE400 login failed" + (f": {' | '.join(hint)}" if hint else " (no dashboard after 30 s)"))
+        raise SystemExit("BE400 login failed" + (f": {' | '.join(hint)}" if hint else " (no dashboard after 60 s)"))
     page.wait_for_load_state("networkidle")
 
 
