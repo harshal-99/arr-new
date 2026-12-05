@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the WAN outage check daily at 08:47 IST
+
+[Timer]
+OnCalendar=*-*-* 08:47:00 Asia/Kolkata
+Persistent=true
+
+[Install]
+WantedBy=timers.target

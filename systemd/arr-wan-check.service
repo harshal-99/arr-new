@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily WAN outage check (Airtel dual-PPPoE fix), emailed via Claude
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/harshal/arr-new/scripts/wan-daily-check.sh
+TimeoutStartSec=2h
