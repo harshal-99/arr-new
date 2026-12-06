@@ -3,3 +3,4 @@ profilarr
 *.log
 jellyfin-serve.json
 diagnostics/
+__pycache__/
