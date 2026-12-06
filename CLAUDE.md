@@ -58,7 +58,7 @@ journalctl --user -u arr-stack.service -f
 
 When internet, NAS or service downtime is reported, gather evidence before naming a cause: `diagnostics/ping/` CSVs, the NAS watchdog log, `ethtool -S` on both ends, sysstat, `sensors`, and `journalctl -b -1` for the previous boot. Then lay out 2–3 competing hypotheses with the evidence for and against each, and keep them all open until the evidence rules the others out.
 
-- Topology: Airtel ONT (192.168.1.1) → BE400 router (192.168.0.1) → the NAS on a BE400 LAN port, and this host behind a 2.5G switch on another LAN port. So host↔NAS traffic crosses the BE400. If other devices stayed online, the ISP and router are unlikely to be the cause.
+- Topology: Airtel ONT (192.168.1.1) → BE400 router (192.168.0.1) → a 2.5G switch on a BE400 LAN port, with this host and the NAS (eth1) both on that switch since 2026-12-06. So host↔NAS traffic no longer crosses the BE400. Before that the NAS was on its own BE400 LAN port. If other devices stayed online, the ISP and router are unlikely to be the cause.
 - Run `scripts/classify-outages.py --since '<date>'` before calling anything an internet outage: it labels each loss episode by all its samples (AIRTEL / ONT / ROUTER / LAN / NAS), and judging by an episode's first sample has mislabelled hours-long LAN failures as ISP drops.
 - If there's an abrupt gap in the logs, ask whether the user force-shut a frozen host before concluding the power was lost.
 - If the breakage started after an Ubuntu release upgrade, start with `scripts/check-samba.sh` and `sudo scripts/configure-ups.sh`, because upgrades replace `/etc/samba/smb.conf` and `/etc/nut/*` with stock files.
