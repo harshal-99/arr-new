@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the home host and Jellyfin from outside the home network
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=TZ=Asia/Kolkata
+ExecStart=/usr/local/bin/home-watch.sh
+StateDirectory=home-watch
+TimeoutStartSec=90
