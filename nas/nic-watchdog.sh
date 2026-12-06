@@ -16,6 +16,16 @@
 #   recovered - when a degraded run ends: its length and counter deltas
 #   status   - every $STATUS_EVERY checks: counter deltas over that period
 # so an outage records what the NAS itself saw, not only what clients saw.
+#
+# Stale SMB clients: when an SMB client vanishes mid-transfer (the Mac Tdarr
+# node sleeping, 2026-12-06), the NAS keeps the connection open, floods the
+# gone client with duplicate ACKs and stops accepting new connections or
+# answering pings - for 18 to 65 minutes - so the ARR stack's CIFS mount
+# hangs. Each check, every established SMB (445) connection whose LAN peer
+# has an unresolved ARP entry (flags 0x0: the NAS asked and got no answer) is
+# counted; after $SMB_STALE_CHECKS checks in a row the watchdog saves a
+# diagnostics snapshot (smb-stale-*.txt) and kills that client's smbd, which
+# closes the connection. A client that wakes up just reconnects.
 # Runs as root from autorun.sh (see nas/autorun.sh); busybox sh compatible.
 
 IFACE="${NIC_WATCHDOG_IFACE:-eth0}"
@@ -28,6 +38,10 @@ MISSED_ALERT="${NIC_WATCHDOG_MISSED_ALERT:-20000}"  # baseline ~1400/check (2026
 LOG_MAX_KB="${NIC_WATCHDOG_LOG_MAX_KB:-1024}"
 LOG_DIR="${NIC_WATCHDOG_LOG_DIR:-/share/CACHEDEV1_DATA/.nic-watchdog}"
 PIDFILE="${NIC_WATCHDOG_PIDFILE:-/var/run/nic-watchdog.pid}"
+SMB_REAP="${NIC_WATCHDOG_SMB_REAP:-1}"                  # 0 = only log, never kill
+SMB_STALE_CHECKS="${NIC_WATCHDOG_SMB_STALE_CHECKS:-12}" # 12 x 15 s = 3 min
+SMB_STATE_DIR=/tmp/nic-watchdog-smb
+SMB_DIAG_KEEP=20
 
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
     echo "nic-watchdog already running (pid $(cat "$PIDFILE"))"
@@ -114,7 +128,86 @@ deltas() {
     echo "rx_mac_missed=+$(($5 - $1)) rx_missed=+$(($6 - $2)) rx_pause_on=+$(($7 - $3)) tx_pause_on=+$(($8 - $4))"
 }
 
-log "started (iface=$IFACE targets=$TARGETS interval=${INTERVAL}s fails=$FAILS cooldown=${COOLDOWN}s status_every=$STATUS_EVERY missed_alert=$MISSED_ALERT rx_mac_missed=$(missed))"
+# "<peer ip> <pid>" for each established SMB connection from a client on
+# $IFACE's subnet (IPv4-mapped IPv6 addresses are folded to IPv4).
+smb_clients() {
+    netstat -tnp 2>/dev/null | awk -v net="$1" '
+        $6 == "ESTABLISHED" && $4 ~ /:445$/ {
+            peer = $5; sub(/^::ffff:/, "", peer); sub(/:[0-9]+$/, "", peer)
+            pid = $7; sub(/\/.*/, "", pid)
+            if (index(peer, net) == 1 && pid ~ /^[0-9]+$/) print peer, pid
+        }'
+}
+
+# Succeeds when the kernel has an ARP entry for $1 that never resolved
+# (flags 0x0): the NAS has been asking for the client and getting no answer.
+arp_unresolved() {
+    awk -v ip="$1" '$1 == ip && $3 == "0x0" { found = 1 } END { exit !found }' /proc/net/arp
+}
+
+smb_diag() {
+    f="$LOG_DIR/smb-stale-$(date +%Y%m%d-%H%M%S).txt"
+    {
+        echo "== $(date '+%F %T') stale SMB client $1"
+        echo "-- uptime/loadavg"; uptime; cat /proc/loadavg
+        echo "-- netstat -tnp"; netstat -tnp 2>&1
+        echo "-- /proc/net/arp"; cat /proc/net/arp
+        echo "-- /proc/net/snmp"; cat /proc/net/snmp
+        echo "-- /proc/net/netstat"; cat /proc/net/netstat
+        echo "-- conntrack"; cat /proc/sys/net/netfilter/nf_conntrack_count 2>&1
+        echo "-- iptables -L -n -v"; iptables -L -n -v 2>&1 | head -120
+        echo "-- top"; top -b -n 1 2>&1 | head -30
+        echo "-- softirqs"; cat /proc/softirqs
+        echo "-- ethtool -S $IFACE"; ethtool -S "$IFACE" 2>&1
+        echo "-- dmesg tail"; dmesg 2>&1 | tail -40
+    } > "$f" 2>&1
+    # shellcheck disable=SC2012 # names are our own timestamps
+    ls -t "$LOG_DIR"/smb-stale-*.txt 2>/dev/null | tail -n +$((SMB_DIAG_KEEP + 1)) | xargs rm -f 2>/dev/null
+    echo "$f"
+}
+
+# One pass over the SMB connections; called every check.
+smb_check() {
+    [ -d "$SMB_STATE_DIR" ] || mkdir -p "$SMB_STATE_DIR"
+    addr=$(ip -4 addr show "$IFACE" 2>/dev/null | awk '$1 == "inet" { split($2, a, "."); print a[1] "." a[2] "." a[3] "."; exit }')
+    [ -n "$addr" ] || return 0
+    clients=$(smb_clients "$addr")
+    seen=""
+    for ip in $(echo "$clients" | awk 'NF { print $1 }' | sort -u); do
+        seen="$seen $ip "
+        state="$SMB_STATE_DIR/$ip"
+        if ! arp_unresolved "$ip"; then
+            rm -f "$state"
+            continue
+        fi
+        n=$(( $(cat "$state" 2>/dev/null || echo 0) + 1 ))
+        echo "$n" > "$state"
+        [ "$n" -eq 1 ] && log "smb client $ip not answering ARP with an SMB connection open; reaping after $SMB_STALE_CHECKS checks"
+        [ "$n" -lt "$SMB_STALE_CHECKS" ] && continue
+        pids=$(echo "$clients" | awk -v ip="$ip" '$1 == ip { print $2 }' | sort -u | tr '\n' ' ')
+        diag=$(smb_diag "$ip")
+        if [ "$SMB_REAP" != 1 ]; then
+            event "SMB client $ip gone for ~$((n * INTERVAL))s with smbd $pids still connected; reaping disabled (diagnostics: $diag)"
+            echo 0 > "$state"
+            continue
+        fi
+        event "SMB client $ip gone for ~$((n * INTERVAL))s; killing its smbd ($pids) to release the connection (diagnostics: $diag)"
+        # shellcheck disable=SC2086 # pids is a space-separated list
+        kill $pids 2>/dev/null
+        sleep 5
+        for p in $pids; do
+            kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null
+        done
+        rm -f "$state"
+    done
+    # Forget clients whose connections are gone.
+    for state in "$SMB_STATE_DIR"/*; do
+        [ -e "$state" ] || continue
+        case "$seen" in *" ${state##*/} "*) ;; *) rm -f "$state" ;; esac
+    done
+}
+
+log "started (iface=$IFACE targets=$TARGETS interval=${INTERVAL}s fails=$FAILS cooldown=${COOLDOWN}s status_every=$STATUS_EVERY missed_alert=$MISSED_ALERT smb_reap=$SMB_REAP smb_stale_checks=$SMB_STALE_CHECKS rx_mac_missed=$(missed))"
 
 fails=0
 last_reset=0
@@ -193,6 +286,8 @@ while true; do
         fi
         fails=0
     fi
+
+    smb_check
 
     checks=$((checks + 1))
     if [ "$checks" -ge "$STATUS_EVERY" ]; then

@@ -135,7 +135,10 @@ while true; do
     exec 3<&- 4<&- 5<&- 6<&-
     temp="$(cpu_temp)"
     echo "$ts,$gw_res,$nas_res,$wan_res,$(pause_frames),$temp,$(cat "$THROTTLE_FILE" 2>/dev/null),$ont_res" >> "$csv"
-    sync "$csv"
+    # fsync only this file. uutils `sync FILE` (Ubuntu 26.04's coreutils)
+    # waits on every filesystem, so a hung NAS CIFS mount blocked the logger
+    # for the whole outage (2026-12-06 16:26). The timeout is a backstop.
+    timeout 5 python3 -I -c 'import os,sys; fd=os.open(sys.argv[1], os.O_WRONLY|os.O_APPEND); os.fsync(fd)' "$csv" 2>/dev/null
 
     if [ -n "$temp" ] && [ "$temp" -ge "$TEMP_ALERT" ]; then
         [ "$hot" -eq 0 ] && echo "$ts: CPU package at ${temp}C (alert threshold ${TEMP_ALERT}C)"
