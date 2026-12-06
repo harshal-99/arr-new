@@ -34,6 +34,12 @@ NAS_CAPTURE_AFTER="${PING_LOGGER_NAS_CAPTURE_AFTER:-10}"
 TEMP_ALERT="${PING_LOGGER_TEMP_ALERT:-95}"
 CAPTURE="${PING_LOGGER_CAPTURE:-1}"
 CAPTURE_BIN=/usr/local/sbin/arr-flood-capture
+# After an episode with internet loss, read the ONT's Airtel session uptime and
+# optical power (scripts/ont.py), to tell a PPPoE/line drop from loss with the
+# session still up. Needs the be400 venv and ONT_PASSWORD in .env.
+ONT_SNAPSHOT="${PING_LOGGER_ONT_SNAPSHOT:-1}"
+ONT_PY="${PING_LOGGER_ONT_PY:-$HOME/.local/share/arr-be400/venv/bin/python}"
+ONT_SNAPSHOT_GAP="${PING_LOGGER_ONT_SNAPSHOT_GAP:-600}"
 
 # New columns go at the end so positional readers of older files keep working.
 HEADER="time,gw_loss,gw_rtt,nas_loss,nas_rtt,wan_loss,wan_rtt,rx_pause_xoff,cpu_temp_c,pkg_throttle_count,ont_loss,ont_rtt"
@@ -95,7 +101,17 @@ capture_lan() {
     echo "$(date '+%F %T'): LAN capture${1:+ ($1)}: ${out:-no output}"
 }
 
+# Background, like capture_lan; at most one snapshot per ONT_SNAPSHOT_GAP s.
+ont_last=0
+ont_snapshot() {
+    [ "$ONT_SNAPSHOT" = 1 ] && [ -x "$ONT_PY" ] || return 0
+    local out
+    out="$(timeout 120 "$ONT_PY" -I "$(dirname "$0")/ont.py" status --quiet 2>&1 | tail -1)"
+    echo "$(date '+%F %T'): ONT after episode: ${out:-no output}"
+}
+
 lossy=0
+wan_hit=0
 nas_lossy=0
 hot=0
 while true; do
@@ -146,14 +162,23 @@ while true; do
     # The ONT isn't part of the streak test: the internet probe covers it.
     if [[ "${gw_res%%,*}" != 0 || "${nas_res%%,*}" != 0 || "${wan_res%%,*}" != 0 ]]; then
         lossy=$((lossy + 1))
+        [ "${wan_res%%,*}" != 0 ] && wan_hit=1
         if [ "$lossy" -eq "$STREAK" ]; then
             echo "$ts: Packet loss started (gateway=${gw_res%%,*}% nas=${nas_res%%,*}% wan=${wan_res%%,*}% ont=${ont_res%%,*}%)"
             check_nas_wan &
             capture_lan &
         fi
     else
-        [ "$lossy" -ge "$STREAK" ] && echo "$ts: Packet loss cleared after $lossy lossy samples"
+        if [ "$lossy" -ge "$STREAK" ]; then
+            echo "$ts: Packet loss cleared after $lossy lossy samples"
+            now="$(date +%s)"
+            if [ "$wan_hit" = 1 ] && [ $((now - ont_last)) -ge "$ONT_SNAPSHOT_GAP" ]; then
+                ont_last="$now"
+                ont_snapshot &
+            fi
+        fi
         lossy=0
+        wan_hit=0
     fi
 
     find "$LOG_DIR" -name 'ping-*.csv' -mtime +"$KEEP_DAYS" -delete 2>/dev/null
