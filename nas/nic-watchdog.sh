@@ -22,8 +22,12 @@
 # gone client with duplicate ACKs and stops accepting new connections or
 # answering pings - for 18 to 65 minutes - so the ARR stack's CIFS mount
 # hangs. Each check, every established SMB (445) connection whose LAN peer
-# has an unresolved ARP entry (flags 0x0: the NAS asked and got no answer) is
-# counted; after $SMB_STALE_CHECKS checks in a row the watchdog saves a
+# looks gone is counted: either its ARP entry is unresolved (flags 0x0: the
+# NAS asked and got no answer) or it ignores 3 ARP probes sent now. The probe
+# is needed because the cache entry can stay resolved while the client is
+# gone (the Windows Tdarr node, 2026-12-07: the NAS flooded its MAC for 28
+# minutes without ever re-ARPing, so the cache check alone never reaped it).
+# After $SMB_STALE_CHECKS checks in a row the watchdog saves a
 # diagnostics snapshot (smb-stale-*.txt) and kills that client's smbd, which
 # closes the connection. A client that wakes up just reconnects.
 # Runs as root from autorun.sh (see nas/autorun.sh); busybox sh compatible.
@@ -139,10 +143,11 @@ smb_clients() {
         }'
 }
 
-# Succeeds when the kernel has an ARP entry for $1 that never resolved
-# (flags 0x0): the NAS has been asking for the client and getting no answer.
-arp_unresolved() {
-    awk -v ip="$1" '$1 == ip && $3 == "0x0" { found = 1 } END { exit !found }' /proc/net/arp
+# Succeeds when client $1 looks gone: the kernel has an ARP entry for it
+# that never resolved (flags 0x0), or it answers none of 3 ARP probes.
+client_gone() {
+    awk -v ip="$1" '$1 == ip && $3 == "0x0" { found = 1 } END { exit !found }' /proc/net/arp && return 0
+    ! arping -q -c 3 -w 3 -I "$IFACE" "$1" >/dev/null 2>&1
 }
 
 smb_diag() {
@@ -176,7 +181,8 @@ smb_check() {
     for ip in $(echo "$clients" | awk 'NF { print $1 }' | sort -u); do
         seen="$seen $ip "
         state="$SMB_STATE_DIR/$ip"
-        if ! arp_unresolved "$ip"; then
+        if ! client_gone "$ip"; then
+            [ -e "$state" ] && log "smb client $ip answering ARP again after $(cat "$state") checks; not reaping"
             rm -f "$state"
             continue
         fi
