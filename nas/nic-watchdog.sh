@@ -30,6 +30,16 @@
 # After $SMB_STALE_CHECKS checks in a row the watchdog saves a
 # diagnostics snapshot (smb-stale-*.txt) and kills that client's smbd, which
 # closes the connection. A client that wakes up just reconnects.
+# Every port-445 socket counts, in any state but LISTEN/TIME_WAIT and with
+# or without an owning smbd: on 2026-12-09 the stuck socket to 192.168.0.41
+# dropped out of the ESTABLISHED-with-pid view 4 minutes before the outage,
+# so the reaper forgot it while the NAS stayed dark for 2 hours. An ownerless
+# socket can't be closed by killing smbd (and QTS has no `ss -K`), and its
+# ~180 dup ACKs/s show something kept sending to it as the client (it stopped
+# when the BE400 restarted). So the reap also drops that client's port-445
+# traffic both ways with iptables, which ends the ACK loop and lets the
+# kernel time the socket out. The drop is lifted when the client answers ARP
+# again, when it has no port-445 socket left, or after $SMB_BLOCK_MAX seconds.
 # Runs as root from autorun.sh (see nas/autorun.sh); busybox sh compatible.
 
 IFACE="${NIC_WATCHDOG_IFACE:-eth0}"
@@ -44,6 +54,7 @@ LOG_DIR="${NIC_WATCHDOG_LOG_DIR:-/share/CACHEDEV1_DATA/.nic-watchdog}"
 PIDFILE="${NIC_WATCHDOG_PIDFILE:-/var/run/nic-watchdog.pid}"
 SMB_REAP="${NIC_WATCHDOG_SMB_REAP:-1}"                  # 0 = only log, never kill
 SMB_STALE_CHECKS="${NIC_WATCHDOG_SMB_STALE_CHECKS:-12}" # 12 x 15 s = 3 min
+SMB_BLOCK_MAX="${NIC_WATCHDOG_SMB_BLOCK_MAX:-1800}"     # longest a gone client stays dropped
 SMB_STATE_DIR=/tmp/nic-watchdog-smb
 SMB_DIAG_KEEP=20
 
@@ -132,15 +143,40 @@ deltas() {
     echo "rx_mac_missed=+$(($5 - $1)) rx_missed=+$(($6 - $2)) rx_pause_on=+$(($7 - $3)) tx_pause_on=+$(($8 - $4))"
 }
 
-# "<peer ip> <pid>" for each established SMB connection from a client on
+# "<peer ip> <pid or -> <state>" for each SMB socket (local port 445, any
+# state but LISTEN/TIME_WAIT, owned by smbd or not) from a client on
 # $IFACE's subnet (IPv4-mapped IPv6 addresses are folded to IPv4).
 smb_clients() {
     netstat -tnp 2>/dev/null | awk -v net="$1" '
-        $6 == "ESTABLISHED" && $4 ~ /:445$/ {
+        $1 ~ /^tcp/ && $4 ~ /:445$/ && $6 != "LISTEN" && $6 != "TIME_WAIT" {
             peer = $5; sub(/^::ffff:/, "", peer); sub(/:[0-9]+$/, "", peer)
             pid = $7; sub(/\/.*/, "", pid)
-            if (index(peer, net) == 1 && pid ~ /^[0-9]+$/) print peer, pid
+            if (pid !~ /^[0-9]+$/) pid = "-"
+            if (index(peer, net) == 1) print peer, pid, $6
         }'
+}
+
+# Drop (or stop dropping) port-445 traffic to and from client $2.
+smb_block() {
+    iptables -C INPUT -s "$2" -p tcp --dport 445 -j DROP 2>/dev/null
+    present=$?
+    if [ "$1" = on ]; then
+        [ "$present" -eq 0 ] && return 0
+        iptables -I INPUT -s "$2" -p tcp --dport 445 -j DROP &&
+            iptables -I OUTPUT -d "$2" -p tcp --sport 445 -j DROP
+    else
+        while iptables -D INPUT -s "$2" -p tcp --dport 445 -j DROP 2>/dev/null; do :; done
+        while iptables -D OUTPUT -d "$2" -p tcp --sport 445 -j DROP 2>/dev/null; do :; done
+    fi
+}
+
+# Lift the drop on client $1 (no-op if it isn't dropped), saying why.
+smb_unblock() {
+    b="$SMB_STATE_DIR/$1.blocked"
+    [ -e "$b" ] || return 0
+    smb_block off "$1"
+    event "SMB client $1: stopped dropping its port-445 traffic ($2, after $(( $(date +%s) - $(cat "$b") ))s)"
+    rm -f "$b"
 }
 
 # Succeeds when client $1 looks gone: the kernel has an ARP entry for it
@@ -178,38 +214,62 @@ smb_check() {
     [ -n "$addr" ] || return 0
     clients=$(smb_clients "$addr")
     seen=""
+    now=$(date +%s)
     for ip in $(echo "$clients" | awk 'NF { print $1 }' | sort -u); do
         seen="$seen $ip "
         state="$SMB_STATE_DIR/$ip"
+        socks=$(echo "$clients" | awk -v ip="$ip" '$1 == ip { printf "%s%s/%s", sep, $3, $2; sep = " " }')
         if ! client_gone "$ip"; then
             [ -e "$state" ] && log "smb client $ip answering ARP again after $(cat "$state") checks; not reaping"
             rm -f "$state"
+            smb_unblock "$ip" "it answers ARP again"
+            continue
+        fi
+        if [ -e "$state.blocked" ]; then
+            if [ $((now - $(cat "$state.blocked"))) -ge "$SMB_BLOCK_MAX" ]; then
+                smb_unblock "$ip" "block time limit, sockets still open: $socks"
+                rm -f "$state"
+            fi
             continue
         fi
         n=$(( $(cat "$state" 2>/dev/null || echo 0) + 1 ))
         echo "$n" > "$state"
-        [ "$n" -eq 1 ] && log "smb client $ip not answering ARP with an SMB connection open; reaping after $SMB_STALE_CHECKS checks"
+        [ "$n" -eq 1 ] && log "smb client $ip not answering ARP with SMB sockets open ($socks); reaping after $SMB_STALE_CHECKS checks"
         [ "$n" -lt "$SMB_STALE_CHECKS" ] && continue
-        pids=$(echo "$clients" | awk -v ip="$ip" '$1 == ip { print $2 }' | sort -u | tr '\n' ' ')
+        pids=$(echo "$clients" | awk -v ip="$ip" '$1 == ip && $2 != "-" { print $2 }' | sort -u | tr '\n' ' ')
         diag=$(smb_diag "$ip")
         if [ "$SMB_REAP" != 1 ]; then
-            event "SMB client $ip gone for ~$((n * INTERVAL))s with smbd $pids still connected; reaping disabled (diagnostics: $diag)"
+            event "SMB client $ip gone for ~$((n * INTERVAL))s with SMB sockets $socks; reaping disabled (diagnostics: $diag)"
             echo 0 > "$state"
             continue
         fi
-        event "SMB client $ip gone for ~$((n * INTERVAL))s; killing its smbd ($pids) to release the connection (diagnostics: $diag)"
-        # shellcheck disable=SC2086 # pids is a space-separated list
-        kill $pids 2>/dev/null
-        sleep 5
-        for p in $pids; do
-            kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null
-        done
+        event "SMB client $ip gone for ~$((n * INTERVAL))s with SMB sockets $socks; killing smbd (${pids:-none}) and dropping its port-445 traffic (diagnostics: $diag)"
+        if smb_block on "$ip"; then
+            echo "$now" > "$state.blocked"
+        else
+            event "SMB client $ip: iptables drop failed"
+        fi
+        if [ -n "$pids" ]; then
+            # shellcheck disable=SC2086 # pids is a space-separated list
+            kill $pids 2>/dev/null
+            sleep 5
+            for p in $pids; do
+                kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null
+            done
+        fi
         rm -f "$state"
     done
-    # Forget clients whose connections are gone.
+    # Forget clients whose sockets are gone, and lift their drops.
     for state in "$SMB_STATE_DIR"/*; do
         [ -e "$state" ] || continue
-        case "$seen" in *" ${state##*/} "*) ;; *) rm -f "$state" ;; esac
+        ip=${state##*/}; ip=${ip%.blocked}
+        case "$seen" in
+            *" $ip "*) ;;
+            *) case "$state" in
+                   *.blocked) smb_unblock "$ip" "its SMB sockets are gone" ;;
+                   *) rm -f "$state" ;;
+               esac ;;
+        esac
     done
 }
 
