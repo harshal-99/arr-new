@@ -30,8 +30,8 @@
 # After $SMB_STALE_CHECKS checks in a row the watchdog saves a
 # diagnostics snapshot (smb-stale-*.txt) and kills that client's smbd, which
 # closes the connection. A client that wakes up just reconnects.
-# Every port-445 socket counts, in any state but LISTEN/TIME_WAIT and with
-# or without an owning smbd: on 2026-12-09 the stuck socket to 192.168.0.41
+# Every port-445 socket counts, in any state but LISTEN and with or
+# without an owning smbd: on 2026-12-09 the stuck socket to 192.168.0.41
 # dropped out of the ESTABLISHED-with-pid view 4 minutes before the outage,
 # so the reaper forgot it while the NAS stayed dark for 2 hours. An ownerless
 # socket can't be closed by killing smbd (and QTS has no `ss -K`), and its
@@ -39,7 +39,12 @@
 # when the BE400 restarted). So the reap also drops that client's port-445
 # traffic both ways with iptables, which ends the ACK loop and lets the
 # kernel time the socket out. The drop is lifted when the client answers ARP
-# again, when it has no port-445 socket left, or after $SMB_BLOCK_MAX seconds.
+# again or after $SMB_BLOCK_MAX seconds.
+# A client stays tracked once flagged, even if netstat stops listing its
+# socket: on 2026-12-09 21:48 win-lap's (192.168.0.182) socket left the list
+# 3 minutes into the count while the NAS kept dup-ACKing it until 21:53, and
+# the reaper silently forgot it. A tracked client is dropped from tracking
+# only when it answers ARP again or its block times out.
 # Runs as root from autorun.sh (see nas/autorun.sh); busybox sh compatible.
 
 IFACE="${NIC_WATCHDOG_IFACE:-eth0}"
@@ -144,11 +149,12 @@ deltas() {
 }
 
 # "<peer ip> <pid or -> <state>" for each SMB socket (local port 445, any
-# state but LISTEN/TIME_WAIT, owned by smbd or not) from a client on
+# state but LISTEN, owned by smbd or not) from a client on
 # $IFACE's subnet (IPv4-mapped IPv6 addresses are folded to IPv4).
 smb_clients() {
-    netstat -tnp 2>/dev/null | awk -v net="$1" '
-        $1 ~ /^tcp/ && $4 ~ /:445$/ && $6 != "LISTEN" && $6 != "TIME_WAIT" {
+    # -W: busybox otherwise truncates long (IPv4-mapped IPv6) addresses.
+    netstat -tnpW 2>/dev/null | awk -v net="$1" '
+        $1 ~ /^tcp/ && $4 ~ /:445$/ && $6 != "LISTEN" {
             peer = $5; sub(/^::ffff:/, "", peer); sub(/:[0-9]+$/, "", peer)
             pid = $7; sub(/\/.*/, "", pid)
             if (pid !~ /^[0-9]+$/) pid = "-"
@@ -213,12 +219,13 @@ smb_check() {
     addr=$(ip -4 addr show "$IFACE" 2>/dev/null | awk '$1 == "inet" { split($2, a, "."); print a[1] "." a[2] "." a[3] "."; exit }')
     [ -n "$addr" ] || return 0
     clients=$(smb_clients "$addr")
-    seen=""
     now=$(date +%s)
-    for ip in $(echo "$clients" | awk 'NF { print $1 }' | sort -u); do
-        seen="$seen $ip "
+    # Clients with a socket now, plus every client already being tracked.
+    tracked=$(ls "$SMB_STATE_DIR" 2>/dev/null | sed 's/[.]blocked$//')
+    for ip in $( { echo "$clients" | awk 'NF { print $1 }'; echo "$tracked"; } | awk 'NF' | sort -u); do
         state="$SMB_STATE_DIR/$ip"
         socks=$(echo "$clients" | awk -v ip="$ip" '$1 == ip { printf "%s%s/%s", sep, $3, $2; sep = " " }')
+        [ -n "$socks" ] || socks="none listed"
         if ! client_gone "$ip"; then
             [ -e "$state" ] && log "smb client $ip answering ARP again after $(cat "$state") checks; not reaping"
             rm -f "$state"
@@ -258,18 +265,6 @@ smb_check() {
             done
         fi
         rm -f "$state"
-    done
-    # Forget clients whose sockets are gone, and lift their drops.
-    for state in "$SMB_STATE_DIR"/*; do
-        [ -e "$state" ] || continue
-        ip=${state##*/}; ip=${ip%.blocked}
-        case "$seen" in
-            *" $ip "*) ;;
-            *) case "$state" in
-                   *.blocked) smb_unblock "$ip" "its SMB sockets are gone" ;;
-                   *) rm -f "$state" ;;
-               esac ;;
-        esac
     done
 }
 
