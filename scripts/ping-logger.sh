@@ -40,6 +40,15 @@ CAPTURE_BIN=/usr/local/sbin/arr-flood-capture
 ONT_SNAPSHOT="${PING_LOGGER_ONT_SNAPSHOT:-1}"
 ONT_PY="${PING_LOGGER_ONT_PY:-$HOME/.local/share/arr-be400/venv/bin/python}"
 ONT_SNAPSHOT_GAP="${PING_LOGGER_ONT_SNAPSHOT_GAP:-600}"
+# Once the NAS has been unreachable this many samples (~3 min) while the
+# BE400 still answers, download the BE400's system log (scripts/be400.py
+# syslog). Its log lives in RAM and a router restart, the only thing that has
+# cleared these NAS outages (2026-12-09, 2026-12-11), wipes it, so it must be
+# saved mid-outage. At most one per BE400_SYSLOG_GAP s. Logs out any admin
+# session open in a browser (the BE400 allows one). Needs BE400_PASSWORD.
+BE400_SYSLOG="${PING_LOGGER_BE400_SYSLOG:-1}"
+BE400_SYSLOG_AFTER="${PING_LOGGER_BE400_SYSLOG_AFTER:-28}"
+BE400_SYSLOG_GAP="${PING_LOGGER_BE400_SYSLOG_GAP:-1200}"
 
 # New columns go at the end so positional readers of older files keep working.
 HEADER="time,gw_loss,gw_rtt,nas_loss,nas_rtt,wan_loss,wan_rtt,rx_pause_xoff,cpu_temp_c,pkg_throttle_count,ont_loss,ont_rtt"
@@ -110,6 +119,15 @@ ont_snapshot() {
     echo "$(date '+%F %T'): ONT after episode: ${out:-no output}"
 }
 
+# Background, like ont_snapshot.
+be400_last=0
+be400_syslog() {
+    [ "$BE400_SYSLOG" = 1 ] && [ -x "$ONT_PY" ] || return 0
+    local out
+    out="$(timeout 180 "$ONT_PY" -I "$(dirname "$0")/be400.py" syslog 2>&1 | tail -1)"
+    echo "$(date '+%F %T'): BE400 syslog during NAS outage: ${out:-no output}"
+}
+
 lossy=0
 wan_hit=0
 nas_lossy=0
@@ -155,6 +173,13 @@ while true; do
         if [ "$nas_lossy" -eq "$NAS_CAPTURE_AFTER" ]; then
             echo "$ts: NAS unreachable for $nas_lossy samples (gateway=${gw_res%%,*}% wan=${wan_res%%,*}% ont=${ont_res%%,*}%)"
             capture_lan nas &
+        fi
+        if [ "$nas_lossy" -eq "$BE400_SYSLOG_AFTER" ] && [ "${gw_res%%,*}" != 100 ]; then
+            now="$(date +%s)"
+            if [ $((now - be400_last)) -ge "$BE400_SYSLOG_GAP" ]; then
+                be400_last="$now"
+                be400_syslog &
+            fi
         fi
     else
         nas_lossy=0

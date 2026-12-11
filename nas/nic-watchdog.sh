@@ -45,6 +45,14 @@
 # 3 minutes into the count while the NAS kept dup-ACKing it until 21:53, and
 # the reaper silently forgot it. A tracked client is dropped from tracking
 # only when it answers ARP again or its block times out.
+# Reaping is OFF by default since 2026-12-11: the "storm" is not the NAS's
+# doing. Captures show each flow is one frame replayed byte-for-byte (same IP
+# id for hours), alongside BE400-forwarded internet frames to the same gone
+# client, so a device between the NAS and the client replays the last frames
+# queued for that MAC. Killing smbd and dropping 445 on the NAS changed
+# nothing on 2026-12-11 (reaped 07:20, outage 07:21-07:40, cleared by a BE400
+# restart). The check still logs and saves an smb-stale-*.txt snapshot;
+# NIC_WATCHDOG_SMB_REAP=1 turns the kill/drop back on.
 # Runs as root from autorun.sh (see nas/autorun.sh); busybox sh compatible.
 
 IFACE="${NIC_WATCHDOG_IFACE:-eth0}"
@@ -57,7 +65,7 @@ MISSED_ALERT="${NIC_WATCHDOG_MISSED_ALERT:-20000}"  # baseline ~1400/check (2026
 LOG_MAX_KB="${NIC_WATCHDOG_LOG_MAX_KB:-1024}"
 LOG_DIR="${NIC_WATCHDOG_LOG_DIR:-/share/CACHEDEV1_DATA/.nic-watchdog}"
 PIDFILE="${NIC_WATCHDOG_PIDFILE:-/var/run/nic-watchdog.pid}"
-SMB_REAP="${NIC_WATCHDOG_SMB_REAP:-1}"                  # 0 = only log, never kill
+SMB_REAP="${NIC_WATCHDOG_SMB_REAP:-0}"                  # 1 = kill smbd + drop 445
 SMB_STALE_CHECKS="${NIC_WATCHDOG_SMB_STALE_CHECKS:-12}" # 12 x 15 s = 3 min
 SMB_BLOCK_MAX="${NIC_WATCHDOG_SMB_BLOCK_MAX:-1800}"     # longest a gone client stays dropped
 SMB_STATE_DIR=/tmp/nic-watchdog-smb
@@ -181,7 +189,11 @@ smb_unblock() {
     b="$SMB_STATE_DIR/$1.blocked"
     [ -e "$b" ] || return 0
     smb_block off "$1"
-    event "SMB client $1: stopped dropping its port-445 traffic ($2, after $(( $(date +%s) - $(cat "$b") ))s)"
+    if [ "$SMB_REAP" = 1 ]; then
+        event "SMB client $1: stopped dropping its port-445 traffic ($2, after $(( $(date +%s) - $(cat "$b") ))s)"
+    else
+        log "smb client $1: no longer tracked ($2, $(( $(date +%s) - $(cat "$b") ))s after the report)"
+    fi
     rm -f "$b"
 }
 
@@ -247,7 +259,10 @@ smb_check() {
         diag=$(smb_diag "$ip")
         if [ "$SMB_REAP" != 1 ]; then
             event "SMB client $ip gone for ~$((n * INTERVAL))s with SMB sockets $socks; reaping disabled (diagnostics: $diag)"
-            echo 0 > "$state"
+            # Report once; the .blocked marker holds it quiet (no iptables
+            # rule is added) until it answers ARP or SMB_BLOCK_MAX passes.
+            echo "$now" > "$state.blocked"
+            rm -f "$state"
             continue
         fi
         event "SMB client $ip gone for ~$((n * INTERVAL))s with SMB sockets $socks; killing smbd (${pids:-none}) and dropping its port-445 traffic (diagnostics: $diag)"
