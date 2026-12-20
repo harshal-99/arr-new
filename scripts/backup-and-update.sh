@@ -144,7 +144,24 @@ fi
 
 # 5. Pull latest docker images
 log "Step 4: Pulling latest docker images..."
-sudo -u "$REAL_USER" docker --context default compose pull
+# Pull a few images at a time and retry: with ~48 parallel pulls a registry
+# token request can miss dockerd's 10s TLS handshake timeout (2026-12-20), and
+# one failure aborts every pull. A failure must not exit here under set -e,
+# since the stack is already stopped and Step 5 has to bring it back.
+PULL_OK=false
+for attempt in 1 2 3; do
+  if sudo -u "$REAL_USER" docker --context default compose --parallel 4 pull; then
+    PULL_OK=true
+    break
+  fi
+  if [ "$attempt" -lt 3 ]; then
+    echo "Pull attempt $attempt failed; retrying in 30s..."
+    sleep 30
+  fi
+done
+if [ "$PULL_OK" = false ]; then
+  echo "WARNING: image pull failed after 3 attempts; restarting services with the current images." >&2
+fi
 
 # 6. Restart services
 log "Step 5: Restarting services..."
@@ -158,6 +175,11 @@ if [ "$USING_SYSTEMD" = true ]; then
 else
   echo "Starting via docker compose..."
   sudo -u "$REAL_USER" docker --context default compose up -d
+fi
+
+if [ "$PULL_OK" = false ]; then
+  log "=== ARR Stack Backup completed, but the image update FAILED (services restarted on old images) ==="
+  exit 1
 fi
 
 log "=== ARR Stack Backup & Update Completed Successfully ==="
